@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Correctness test for the non-gated ReLU^2 no-combine CUTLASS W4A8 MoE path.
+
+Exercises cutlass_w4a8_moe_relu2_nocombine (the Ergo W4AFP8 standard-
+dispatcher path) against a fp32 reference that simulates the INT4 group
+weights and the per-tensor FP8 activation round-trips. Run on an SM90 GPU:
+
+    python -m pytest test/manual/quant/test_cutlass_w4a8_moe_relu2_ergo.py -x
+"""
+
+from typing import Optional
+
+import pytest
+import torch
+
+from sglang.srt.layers.moe.cutlass_w4a8_moe import cutlass_w4a8_moe_relu2_nocombine
+
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+def pack_int4_values_to_int8(int4_values: torch.Tensor) -> torch.Tensor:
+    if int4_values.shape[-1] % 2 != 0:
+        raise ValueError("the last dim size of the int4 tensor must be even.")
+    t = int4_values.to(torch.int8)
+    low, high = t[..., 0::2], t[..., 1::2]
+    return ((high << 4) | (low & 0x0F)).to(torch.int8)
+
+
+def interleave_scales(scales: torch.Tensor, alignment: int = 4) -> torch.Tensor:
+    s0, s1, s2 = scales.shape
+    align = alignment if s2 % alignment == 0 else 1
+    x = scales.reshape(s0, s1, s2 // align, align).permute(0, 2, 1, 3)
+    return x.reshape(s0, s2 // align, s1 * align).contiguous()
+
+
+def fp8_roundtrip(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return (x / scale).to(torch.float8_e4m3fn).float() * scale
+
+
+@pytest.mark.parametrize("M", [1, 2, 8, 33])
+@pytest.mark.parametrize("N", [512, 4096])
+@pytest.mark.parametrize("K", [7168, 8192])
+@pytest.mark.parametrize("E", [8, 32])
+@pytest.mark.parametrize("topk", [8])
+@pytest.mark.parametrize("group_size", [128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
+    torch.manual_seed(1234)
+    device = "cuda"
+
+    # Reference expert weights: quantize random bf16 weights to signed INT4
+    # with per-group scales (symmetric minmax), then dequantize for the
+    # reference computation so both sides see the same quantized weights.
+    def make_quant(e, n, k):
+        w = torch.randn(e, n, k, dtype=torch.float32, device=device) * 0.02
+        groups = k // group_size
+        wg = w.view(e, n, groups, group_size)
+        amax = wg.abs().amax(dim=-1, keepdim=True)
+        scale = (amax / 7.0).clamp(min=1e-8)
+        q = torch.round(wg / scale).clamp(-8, 7)
+        w_q = q.view(e, n, k).to(torch.int8)
+        scale = scale.squeeze(-1)  # [e, n, groups]
+        w_deq = (q * scale).view(e, n, k)
+        return w_q, scale, w_deq
+
+    w1_q, scale_1, w1_deq = make_quant(E, N, K)  # up proj: [E, N, K]
+    w2_q, scale_2, w2_deq = make_quant(E, K, N)  # down proj: [E, K, N]
+
+    # Kernel-side packed weights: int4 pairs along K packed into int8 bytes.
+    w1_q_packed = pack_int4_values_to_int8(w1_q.reshape(E, N, K)).view(E, N, K // 2)
+    w2_q_packed = pack_int4_values_to_int8(w2_q.reshape(E, K, N)).view(E, K, N // 2)
+    w1_scale_rt = interleave_scales(scale_1).to(torch.bfloat16)
+    w2_scale_rt = interleave_scales(scale_2).to(torch.bfloat16)
+
+    a = torch.randn(M, K, dtype=dtype, device=device)
+    a1_scale = (a.abs().amax() / _FP8_MAX).float().clamp(min=1e-12).reshape(1)
+    # Static a2 scale: amax of relu^2 outputs is unknown ahead of time, so
+    # use a calibration-style generous scale (matches static-scheme usage).
+    a2_scale = torch.full((1,), 0.05, dtype=torch.float32, device=device)
+
+    # Strides as W4AFp8MoEMethod.create_weights builds them for is_gated=False.
+    a_strides1 = torch.full((E, 3), K, device=device, dtype=torch.int64)
+    c_strides1 = torch.full((E, 3), N, device=device, dtype=torch.int64)
+    a_strides2 = torch.full((E, 3), N, device=device, dtype=torch.int64)
+    c_strides2 = torch.full((E, 3), K, device=device, dtype=torch.int64)
+    b_strides1, s_strides13 = a_strides1, c_strides1
+    b_strides2, s_strides2 = a_strides2, c_strides2
+
+    expert_offsets = torch.empty((E + 1,), dtype=torch.int32, device=device)
+    problem_sizes1 = torch.empty((E, 3), dtype=torch.int32, device=device)
+    problem_sizes2 = torch.empty((E, 3), dtype=torch.int32, device=device)
+
+    # Routing: every token picks `topk` distinct experts.
+    scores = torch.randn(M, E, dtype=dtype, device=device)
+    topk_ids = torch.argsort(scores, dim=-1, descending=True)[:, :topk].to(torch.int32)
+    topk_weights = torch.rand(M, topk, dtype=torch.float32, device=device)
+    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+
+    routes = cutlass_w4a8_moe_relu2_nocombine(
+        a,
+        w1_q_packed.contiguous(),
+        w2_q_packed.contiguous(),
+        w1_scale_rt,
+        w2_scale_rt,
+        topk_weights,
+        topk_ids,
+        a_strides1,
+        b_strides1,
+        c_strides1,
+        a_strides2,
+        b_strides2,
+        c_strides2,
+        s_strides13,
+        s_strides2,
+        expert_offsets,
+        problem_sizes1,
+        problem_sizes2,
+        a1_scale,
+        a2_scale,
+    )
+    assert routes.shape == (M, topk, K), routes.shape
+    torch.cuda.synchronize()
+
+    # Reference: per (token, route) expert output, unweighted (no_combine).
+    a_q = fp8_roundtrip(a.float(), a1_scale.item())
+    ref = torch.zeros(M, topk, K, dtype=torch.float32, device=device)
+    for t in range(M):
+        for j in range(topk):
+            e = int(topk_ids[t, j])
+            c1 = a_q[t] @ w1_deq[e].T  # [N]
+            h = torch.clamp(c1, min=0.0) ** 2
+            h_q = fp8_roundtrip(h, a2_scale.item())
+            ref[t, j] = h_q @ w2_deq[e].T  # [K]
+
+    torch.testing.assert_close(routes.float(), ref, rtol=1e-2, atol=0.15)
+    print("SUCCESS: relu2_nocombine route outputs match the reference.")
+
+
+if __name__ == "__main__":
+    for m in (1, 8, 33):
+        test_cutlass_w4a8_moe_relu2_nocombine(m, 512, 7168, 8, 8, 128, torch.bfloat16)
+    print("ALL PASSED")

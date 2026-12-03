@@ -94,14 +94,20 @@ class W4AFp8Config(QuantizationConfig):
         is_checkpoint_fp8_serialized = "fp8" in quant_method
         is_checkpoint_w4afp8_serialized = "w4afp8" in quant_method
         linear_activation_scheme = "dynamic"
-        moe_activation_scheme = "static"
+        moe_activation_scheme = config.get("moe_activation_scheme", "static")
         weight_block_size = [128, 128]
+        group_size = int(config.get("group_size", 128))
+        # Layers kept in BF16 (e.g. Ergo attention/dense/shared-expert linears
+        # when only the routed experts are quantized).
+        ignored_layers = list(config.get("ignored_layers") or [])
         return cls(
             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
             is_checkpoint_w4afp8_serialized=is_checkpoint_w4afp8_serialized,
             linear_activation_scheme=linear_activation_scheme,
             moe_activation_scheme=moe_activation_scheme,
             weight_block_size=weight_block_size,
+            group_size=group_size,
+            ignored_layers=ignored_layers,
         )
 
     def get_quant_method(
