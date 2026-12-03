@@ -182,21 +182,37 @@ class RemoteShardReader:
         return self._meta[shard]
 
     def read(self, name: str) -> torch.Tensor:
-        import io
+        import concurrent.futures
         import urllib.request
 
         shard = self.weight_map[name]
         meta = self._shard_meta(shard)[name]
         dtype, shape, (start, end) = meta["dtype"], meta["shape"], meta["data_offsets"]
         url = f"{self.base}/{shard}"
-        req = urllib.request.Request(
-            url, headers={**self.headers, "Range": f"bytes={start}-{end - 1}"}
-        )
-        with urllib.request.urlopen(req) as r:
-            data = r.read()
+        nbytes = end - start
         torch_dtype = _DTYPES.get(dtype)
         if torch_dtype is None:
             raise ValueError(f"unsupported safetensors dtype {dtype!r}")
+
+        def fetch(lo: int, hi: int) -> bytes:
+            req = urllib.request.Request(
+                url, headers={**self.headers, "Range": f"bytes={lo}-{hi - 1}"}
+            )
+            with urllib.request.urlopen(req) as r:
+                return r.read()
+
+        # Parallel chunked fetch: a single range GET on one 8 GB expert slab
+        # is TCP-throughput-bound (~60 MB/s); 8 concurrent chunks multiply
+        # the effective rate against the HF CDN.
+        if nbytes > 512 * 1024 * 1024:
+            nchunks = min(16, max(2, nbytes // (256 * 1024 * 1024)))
+            step = (nbytes + nchunks - 1) // nchunks
+            bounds = [(start + i * step, min(start + (i + 1) * step, end)) for i in range(nchunks)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=nchunks) as ex:
+                parts = list(ex.map(lambda b: fetch(b[0], b[1]), bounds))
+            data = b"".join(parts)
+        else:
+            data = fetch(start, end)
         return torch.frombuffer(bytearray(data), dtype=torch_dtype).reshape(shape)
 
 
