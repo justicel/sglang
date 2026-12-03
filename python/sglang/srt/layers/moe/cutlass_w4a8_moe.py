@@ -692,7 +692,7 @@ def cutlass_w4a8_moe_relu2_nocombine(
     # Non-gated experts project to n directly; problem_sizes2 is unaffected
     # ([count, k, n] either way). With transpose_problem_sizes=True the
     # output-width column is 0 of each [n_out, count, k] triple.
-    problem_sizes1[0::3] = n
+    problem_sizes1[:, 0] = n
 
     gateup_input = torch.empty(
         (m * topk, k),
@@ -876,7 +876,7 @@ def cutlass_w4a8_moe_deepep_normal_relu2_nocombine(
     # Non-gated first-GEMM output width (see cutlass_w4a8_moe_relu2_nocombine).
     # get_cutlass_w4a8_moe_mm_data uses the non-transposed [count, 2n, k]
     # layout, so the output-width column is 1.
-    problem_sizes1[1::3] = n
+    problem_sizes1[:, 1] = n
 
     c1 = torch.empty((m * topk, n), device=device, dtype=torch.bfloat16)
     c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)

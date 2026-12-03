@@ -282,7 +282,7 @@ def debug_wrapper_gemm1(M=8, N=4096, K=8192, E=8, topk=8, group_size=128):
             return False
 
     ps_a = problem_sizes1.clone()
-    ps_a[0::3] = N
+    ps_a[:, 0] = N
     print("variant A ps1 (col0 -> N):", ps_a.tolist())
     ok_a = run_gemm(ps_a, "A: prepare + col0 fixup")
 
