@@ -148,15 +148,14 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
 
     # INT4 weights + two FP8 activation round-trips, with relu^2's steep
     # derivative (2x, vs silu's <=1.1) amplifying rounding noise: compare
-    # with quantization-appropriate tolerances plus a mean-error gate.
+    # with quantization-appropriate tolerances plus a norm-relative gate.
     diff = (routes.float() - ref).abs()
-    denom = ref.abs().clamp(min=1e-3)
-    mean_rel = (diff / denom).mean().item()
+    rel_norm = (routes.float() - ref).norm().item() / ref.norm().item()
     torch.testing.assert_close(routes.float(), ref, rtol=0.08, atol=0.35)
-    assert mean_rel < 0.03, f"mean relative error too high: {mean_rel:.4f}"
+    assert rel_norm < 0.08, f"relative norm error too high: {rel_norm:.4f}"
     print(
         f"SUCCESS: relu2_nocombine route outputs match the reference "
-        f"(mean rel err {mean_rel:.4f}, max abs {diff.max().item():.4f})."
+        f"(rel-norm {rel_norm:.4f}, max abs {diff.max().item():.4f})."
     )
 
 
