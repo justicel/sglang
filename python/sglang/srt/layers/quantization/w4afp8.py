@@ -32,6 +32,20 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 logger = logging.getLogger(__name__)
 
 
+def _is_relu2_nocombine(moe_runner_config) -> bool:
+    """True for non-gated ReLU^2 experts whose output must stay uncombined.
+
+    Ergo builds FusedMoE(activation="relu2", is_gated=False, no_combine=True)
+    and applies a per-expert output RMSNorm before the weighted route sum in
+    the model itself, so the MoE kernel must return raw per-route rows.
+    """
+    return (
+        moe_runner_config is not None
+        and getattr(moe_runner_config, "activation", None) == "relu2"
+        and bool(getattr(moe_runner_config, "no_combine", False))
+    )
+
+
 class W4AFp8Config(QuantizationConfig):
     """Config class for MIXED_PRECISION W4AFp8."""
 
@@ -142,11 +156,18 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
 
         assert "weight_loader" in extra_weight_attrs
 
-        # Fused gate_up_proj (column parallel)
+        # Gated experts fuse gate+up into w13 (2x intermediate, e.g. GLM /
+        # DeepSeek). Non-gated ReLU^2 experts (Ergo) have a single up
+        # projection in w13.
+        runner_config = getattr(layer, "moe_runner_config", None)
+        is_gated = getattr(runner_config, "is_gated", True)
+        proj_mult = 2 if is_gated else 1
+
+        # Fused gate_up_proj (column parallel); single up_proj when non-gated
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
-                intermediate_size_per_partition * 2,
+                intermediate_size_per_partition * proj_mult,
                 hidden_size // 2,
                 dtype=torch.int8,
             ),
@@ -174,7 +195,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         w13_weight_scale = torch.nn.Parameter(
             torch.zeros(
                 num_experts,
-                2 * intermediate_size_per_partition,
+                intermediate_size_per_partition * proj_mult,
                 hidden_size // self.quant_config.group_size,
                 dtype=torch.float32,
             ),
@@ -197,7 +218,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
 
         # Input scales
         w13_input_scale = torch.nn.Parameter(
-            torch.ones((num_experts, 2), dtype=torch.bfloat16),
+            torch.ones((num_experts, proj_mult), dtype=torch.bfloat16),
             requires_grad=False,
         )
         layer.register_parameter("w13_input_scale", w13_input_scale)
@@ -221,7 +242,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         )
         self.c_strides1 = torch.full(
             (num_experts, 3),
-            2 * intermediate_size_per_partition,
+            intermediate_size_per_partition * proj_mult,
             device=device,
             dtype=torch.int64,
         )
@@ -312,6 +333,37 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         topk_output = dispatch_output.topk_output
         topk_weights, topk_ids, _ = topk_output
 
+        if _is_relu2_nocombine(self.moe_runner_config):
+            from sglang.srt.layers.moe.cutlass_w4a8_moe import (
+                cutlass_w4a8_moe_relu2_nocombine,
+            )
+
+            # Non-gated ReLU^2 experts with a model-level finalizer (Ergo):
+            # return uncombined [M, topk, K] route rows.
+            output = cutlass_w4a8_moe_relu2_nocombine(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                topk_weights,
+                topk_ids,
+                self.a_strides1,
+                self.b_strides1,
+                self.c_strides1,
+                self.a_strides2,
+                self.b_strides2,
+                self.c_strides2,
+                self.s_strides13,
+                self.s_strides2,
+                self.expert_offsets,
+                self.problem_sizes1,
+                self.problem_sizes2,
+                layer.w13_input_scale,
+                layer.w2_input_scale,
+            )
+            return StandardCombineInput(hidden_states=output)
+
         output = cutlass_w4a8_moe(
             x,
             layer.w13_weight,
@@ -350,6 +402,38 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
             raise RuntimeError(
                 "W4AFP8 DeepEP low-latency requires FP8 dispatcher output "
                 "with per-token-group scales."
+            )
+
+        if _is_relu2_nocombine(self.moe_runner_config):
+            from sglang.srt.layers.moe.cutlass_w4a8_moe import (
+                cutlass_w4a8_moe_deepep_ll_relu2,
+            )
+
+            # Non-gated ReLU^2 experts (Ergo): return raw per-expert masked
+            # rows for the model's expert_rmsnorm_masked_inplace finalizer.
+            return cutlass_w4a8_moe_deepep_ll_relu2(
+                hidden_states,
+                hidden_scales,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                topk_ids,
+                masked_m,
+                layer.quant_method.a_strides1,
+                layer.quant_method.b_strides1,
+                layer.quant_method.c_strides1,
+                layer.quant_method.a_strides2,
+                layer.quant_method.b_strides2,
+                layer.quant_method.c_strides2,
+                layer.quant_method.s_strides13,
+                layer.quant_method.s_strides2,
+                layer.quant_method.expert_offsets,
+                layer.quant_method.problem_sizes1,
+                layer.quant_method.problem_sizes2,
+                layer.w13_input_scale,
+                layer.w2_input_scale,
+                expected_m=expected_m,
             )
 
         from sglang.srt.layers.moe.cutlass_w4a8_moe import (
@@ -404,6 +488,36 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
 
         num_tokens = hidden_states.shape[0]
         if num_tokens > 0:
+            if _is_relu2_nocombine(self.moe_runner_config):
+                from sglang.srt.layers.moe.cutlass_w4a8_moe import (
+                    cutlass_w4a8_moe_deepep_normal_relu2_nocombine,
+                )
+
+                # Non-gated ReLU^2 experts (Ergo): return uncombined
+                # [num_tokens, topk, hidden] route rows.
+                return cutlass_w4a8_moe_deepep_normal_relu2_nocombine(
+                    hidden_states,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                    topk_weights,
+                    topk_idx,
+                    self.a_strides1,
+                    self.b_strides1,
+                    self.c_strides1,
+                    self.a_strides2,
+                    self.b_strides2,
+                    self.c_strides2,
+                    self.s_strides13,
+                    self.s_strides2,
+                    self.expert_offsets,
+                    self.problem_sizes1,
+                    self.problem_sizes2,
+                    layer.w13_input_scale,
+                    layer.w2_input_scale,
+                )
+
             from sglang.srt.layers.moe.cutlass_w4a8_moe import (
                 cutlass_w4a8_moe_deepep_normal,
             )

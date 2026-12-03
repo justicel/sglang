@@ -40,6 +40,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from sglang.srt.layers.quantization.w4afp8 import W4AFp8MoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -688,6 +689,13 @@ def _expert_stack_params(mod: ErgoMoEFeedForward) -> dict[str, nn.Parameter]:
                 "up_proj_scale": ex.w13_weight_scale,
                 "down_proj_scale": ex.w2_weight_scale,
             }
+        elif isinstance(ex.quant_method, W4AFp8MoEMethod):
+            params |= {
+                "up_proj_scale": ex.w13_weight_scale_inv,
+                "down_proj_scale": ex.w2_weight_scale_inv,
+                "up_proj_input_scale": ex.w13_input_scale,
+                "down_proj_input_scale": ex.w2_input_scale,
+            }
         else:
             raise ValueError(
                 f"Unsupported Ergo expert quantization: {type(ex.quant_method).__name__}"
@@ -756,7 +764,11 @@ def _load_experts(
     )
     loc = experts[first_id - first_expert_id : end_id - first_expert_id]
     # Packed weights and UE8M0 scales already store the input dim last.
-    if mod.quantize_experts_on_load or param.element_size() != 1:
+    # Per-expert input scales are 1-D [E] slabs and must not be transposed.
+    if (
+        loc.ndim == 3
+        and (mod.quantize_experts_on_load or param.element_size() != 1)
+    ):
         loc = loc.transpose(1, 2)
     if not mod.quantize_experts_on_load:
         param.data[loc_sl].copy_(loc)

@@ -41,18 +41,35 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             getattr(tokenizer, "control_protocol", None) is not None
         )
     quantization = cfg.quantization or get_quantization_config(hf_config)
-    if cfg.moe_runner_backend == "auto":
-        overrides["moe_runner_backend"] = "deep_gemm"
-    if quantization == "mxfp4" and not get_platform().is_sm100:
-        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
-    if cfg.ep_size > 1:
-        if cfg.moe_a2a_backend == "none":
-            overrides["moe_a2a_backend"] = "deepep_v2"
-        elif cfg.moe_a2a_backend != "deepep_v2":
-            raise ValueError(
-                "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
-                f"(default); got {cfg.moe_a2a_backend!r}."
-            )
+    if quantization == "w4afp8":
+        # W4AFP8 experts run SGLang's native CUTLASS W4A8 grouped GEMM
+        # (Hopper/SM90-capable) invoked directly from the quant method, so
+        # the DeepGEMM runner default does not apply, and the DeepEP v2
+        # adapter only feeds FP8/MXFP8 expert formats. Route through the
+        # standard dispatcher (all-reduce EP): the model splits tokens
+        # across the attention-TP group and all-gathers the routed branch.
+        if cfg.ep_size > 1:
+            if cfg.moe_a2a_backend in (None, "auto", "none"):
+                overrides["moe_a2a_backend"] = "none"
+            elif cfg.moe_a2a_backend != "none":
+                raise ValueError(
+                    "Ergo with --quantization w4afp8 requires the standard "
+                    "dispatcher (--moe-a2a-backend none); got "
+                    f"{cfg.moe_a2a_backend!r}."
+                )
+    else:
+        if cfg.moe_runner_backend == "auto":
+            overrides["moe_runner_backend"] = "deep_gemm"
+        if quantization == "mxfp4" and not get_platform().is_sm100:
+            raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+        if cfg.ep_size > 1:
+            if cfg.moe_a2a_backend == "none":
+                overrides["moe_a2a_backend"] = "deepep_v2"
+            elif cfg.moe_a2a_backend != "deepep_v2":
+                raise ValueError(
+                    "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
+                    f"(default); got {cfg.moe_a2a_backend!r}."
+                )
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.

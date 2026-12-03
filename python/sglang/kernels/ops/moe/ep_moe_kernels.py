@@ -142,6 +142,41 @@ def deepep_post_reorder_triton_kernel(
 
 
 @triton.jit
+def deepep_post_reorder_per_route_triton_kernel(
+    down_output_ptr,
+    output_ptr,
+    src2dst_ptr,
+    topk,
+    hidden_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Uncombined per-route scatter for the DeepEP normal path.
+
+    out[token, idx, :] = down_output[src2dst[token, idx]] with no topk
+    weights; rows whose destination is -1 are zeroed. Counterpart of
+    deepep_post_reorder_triton_kernel for no_combine layers.
+    """
+    InDtype = down_output_ptr.dtype.element_ty
+
+    src_idx = tl.program_id(0).to(tl.int64)
+    src2dst_ptr = src2dst_ptr + src_idx * topk
+
+    for start_offset in tl.range(0, hidden_size, BLOCK_SIZE):
+        offset = start_offset + tl.arange(0, BLOCK_SIZE)
+        mask = offset < hidden_size
+        for idx in range(topk):
+            dst_idx = tl.load(src2dst_ptr + idx).to(tl.int64)
+            out_row = (src_idx * topk + idx) * hidden_size
+            if dst_idx >= 0:
+                load_ptr = down_output_ptr + dst_idx * hidden_size
+                in_data = tl.load(load_ptr + offset, mask=mask)
+                tl.store(output_ptr + out_row + offset, in_data, mask=mask)
+            else:
+                zero = tl.zeros([BLOCK_SIZE], dtype=InDtype)
+                tl.store(output_ptr + out_row + offset, zero, mask=mask)
+
+
+@triton.jit
 def compute_src2dst_triton_kernel(
     sorted_topk_ids, reorder_ids, src2dst, num_toks, BLOCK_SIZE: tl.constexpr
 ):
@@ -1779,6 +1814,139 @@ def post_reorder_for_cutlass_moe(
     )
 
 
+@triton.jit
+def post_reorder_per_route_triton_kernel_for_cutlass_moe(
+    down_output_ptr,
+    output_ptr,
+    src2dst_ptr,
+    topk_ids_ptr,
+    num_local_experts,
+    topk,
+    num_tokens,
+    hidden_size,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """Uncombined per-route scatter for no_combine CUTLASS W4A8 MoE layers.
+
+    Writes out[token, idx, :] = down_output[src2dst[token, idx]] without topk
+    weights or routed scaling; routes outside the local expert range are
+    zeroed. The caller's finalizer (e.g. Ergo's per-expert output RMSNorm +
+    weighted route sum) consumes the raw rows.
+    """
+    OutDtype = output_ptr.dtype.element_ty
+
+    offset = BLOCK_SIZE * tl.program_id(1) + tl.arange(0, BLOCK_SIZE)
+    mask = offset < hidden_size
+
+    start_src_idx = tl.program_id(0)
+    step = tl.num_programs(0)
+
+    for src_idx_int32 in tl.range(
+        start_src_idx, num_tokens, step, num_stages=NUM_STAGES
+    ):
+        src_idx = src_idx_int32.to(tl.int64)
+        token_src2dst_ptr = src2dst_ptr + src_idx * topk
+        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
+
+        for idx in range(topk):
+            expert_id = tl.load(token_topk_ids_ptr + idx)
+            out_row = (src_idx * topk + idx) * hidden_size
+            if (expert_id >= 0) & (expert_id < num_local_experts):
+                dst_idx = tl.load(token_src2dst_ptr + idx).to(tl.int64)
+                in_data = tl.load(
+                    down_output_ptr + dst_idx * hidden_size + offset, mask=mask
+                )
+                tl.store(output_ptr + out_row + offset, in_data, mask=mask)
+            else:
+                zero = tl.zeros([BLOCK_SIZE], dtype=OutDtype)
+                tl.store(output_ptr + out_row + offset, zero, mask=mask)
+
+
+def post_reorder_per_route_for_cutlass_moe(
+    down_output,
+    output,
+    src2dst,
+    topk_ids,
+    num_local_experts,
+    topk,
+    num_tokens,
+    hidden_size,
+):
+    grid, block_dim = _get_launch_config_2d(down_output.device, num_tokens, hidden_size)
+
+    post_reorder_per_route_triton_kernel_for_cutlass_moe[grid](
+        down_output_ptr=down_output,
+        output_ptr=output,
+        src2dst_ptr=src2dst,
+        topk_ids_ptr=topk_ids,
+        num_local_experts=num_local_experts,
+        topk=topk,
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        BLOCK_SIZE=block_dim,
+        NUM_STAGES=3,
+    )
+
+
+@triton.jit
+def _relu2_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    num_tokens_tensor_ptr,
+    intermediate_size,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """relu(x)^2 + static per-tensor FP8 quantization for non-gated experts.
+
+    Non-gated counterpart of silu_mul_static_tensorwise_quant_triton_kernel_
+    for_cutlass_moe: the first GEMM output is [tokens, N] with no gate/up
+    split, so flat ids map directly to elements.
+    """
+    OutDtype = output_ptr.dtype.element_ty
+
+    num_tokens = tl.load(num_tokens_tensor_ptr)
+    numel = num_tokens * intermediate_size
+    scale = 1.0 / tl.load(scale_ptr)
+
+    start_idx = tl.program_id(0) * BLOCK_SIZE
+    step = tl.num_programs(0) * BLOCK_SIZE
+
+    for id in tl.range(start_idx, numel, step, num_stages=NUM_STAGES):
+        ids = id + tl.arange(0, BLOCK_SIZE)
+        mask = ids < numel
+
+        x = tl.load(input_ptr + ids, mask=mask, other=0.0).to(tl.float32)
+        act = tl.maximum(x, 0.0)
+        act = act * act
+        tl.store(output_ptr + ids, (act * scale).to(OutDtype), mask=mask)
+
+
+def relu2_static_tensorwise_quant_for_cutlass_moe(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    scale: torch.Tensor,
+    num_tokens_tensor: torch.Tensor,
+    expected_num_tokens: int,
+    intermediate_size: int,
+):
+    grid, block_dim = _get_launch_config_1d(
+        input.device, expected_num_tokens * intermediate_size
+    )
+
+    _relu2_static_tensorwise_quant_triton_kernel_for_cutlass_moe[grid](
+        input_ptr=input,
+        output_ptr=output,
+        scale_ptr=scale,
+        num_tokens_tensor_ptr=num_tokens_tensor,
+        intermediate_size=intermediate_size,
+        BLOCK_SIZE=block_dim,
+        NUM_STAGES=3,
+    )
+
+
 def _check_out_buffer(tensor, shape, device, name: str) -> None:
     if (
         tuple(tensor.shape) != tuple(shape)
@@ -3239,6 +3407,120 @@ def silu_and_mul_masked_post_per_tensor_quant_fwd(
     fp8_min = -fp8_max
 
     _silu_and_mul_post_per_tensor_quant_kernel[grid](
+        input,
+        *input.stride(),
+        output,
+        *output.stride(),
+        scale,
+        masked_m,
+        inner_dim,
+        fp8_max,
+        fp8_min,
+        BLOCK_N=BLOCK_N,
+        NUM_STAGE=NUM_STAGES,
+    )
+    return output
+
+
+@triton.jit
+def _relu2_post_per_tensor_quant_kernel(
+    input_ptr,
+    stride_input_expert,
+    stride_input_token,
+    output_ptr,
+    stride_output_expert,
+    stride_output_token,
+    scale_ptr,
+    masked_m_ptr,
+    inner_dim,
+    fp8_max,
+    fp8_min,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGE: tl.constexpr,
+):
+    """
+    Triton kernel: relu(x)^2 + per-tensor FP8 quantization (non-gated experts).
+
+    Shape:
+        input:  [E, T_padded, D] (bf16)
+        output: [E, T_padded, D], dtype=float8_e4m3fn
+    """
+    expert_id = tl.program_id(2)
+    block_id_token = tl.program_id(1)
+    block_id_dim = tl.program_id(0)
+
+    num_token_blocks = tl.num_programs(1)
+
+    token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
+
+    scale = 1.0 / tl.load(scale_ptr).to(tl.float32)
+
+    stride_input_expert = tl.cast(stride_input_expert, tl.int32)
+    stride_output_expert = tl.cast(stride_output_expert, tl.int32)
+    stride_input_token = tl.cast(stride_input_token, tl.int32)
+    stride_output_token = tl.cast(stride_output_token, tl.int32)
+
+    offset_d = block_id_dim * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_d = offset_d < inner_dim
+
+    input_base_offs = input_ptr + expert_id * stride_input_expert + offset_d
+    output_base_offs = output_ptr + expert_id * stride_output_expert + offset_d
+
+    for token_idx in tl.range(
+        block_id_token, token_num_cur_expert, num_token_blocks, num_stages=NUM_STAGE
+    ):
+        x_ptr = input_base_offs + token_idx * stride_input_token
+        x = tl.load(x_ptr, mask=mask_d, other=0.0).to(tl.float32)
+
+        # ReLU^2: relu(x) * relu(x)
+        act = tl.maximum(x, 0.0)
+        act = act * act
+
+        scaled = act * scale
+        output_q = tl.clamp(scaled, fp8_min, fp8_max).to(output_ptr.dtype.element_ty)
+        out_ptr = output_base_offs + token_idx * stride_output_token
+        tl.store(out_ptr, output_q, mask=mask_d)
+
+
+def relu2_masked_post_per_tensor_quant_fwd(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    masked_m: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Fused ReLU^2 + Per-Tensor Quantization to FP8 (non-gated experts).
+
+    Args:
+        input: [expert_num, token_num_padded, inner_dim] (bf16)
+        output: [expert_num, token_num_padded, inner_dim], dtype=torch.float8_e4m3fn
+        masked_m: [expert_num], actual token count for each expert
+        scale: [1] or [expert_num], quantization scale (per-tensor or per-expert)
+
+    Returns:
+        output tensor
+    """
+    assert input.is_contiguous()
+    assert output.is_contiguous()
+    assert output.dtype == torch.float8_e4m3fn
+    assert input.ndim == 3
+    assert input.shape[0] == masked_m.shape[0]
+    assert scale.numel() == 1 or scale.shape[0] == input.shape[0]
+
+    expert_num = input.shape[0]
+    inner_dim = input.shape[-1]
+
+    BLOCK_N = 256
+    BLOCK_M = 64 if expert_num < 4 else 32
+    NUM_STAGES = 3
+    hidden_dim_split_block_num = triton.cdiv(inner_dim, BLOCK_N)
+
+    grid = (hidden_dim_split_block_num, BLOCK_M, expert_num)
+    finfo = torch.finfo(torch.float8_e4m3fn)
+    fp8_max = finfo.max
+    fp8_min = -fp8_max
+
+    _relu2_post_per_tensor_quant_kernel[grid](
         input,
         *input.stride(),
         output,
