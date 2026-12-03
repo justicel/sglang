@@ -431,12 +431,38 @@ def tokenize_calib(args, tok_src: str, vocab_size: int) -> torch.Tensor:
             for line in Path(args.calib_file).read_text().splitlines()
             if line.strip()
         ]
-    ids = [tok.encode(t)[: args.calib_seq_len] for t in texts]
-    ids = [i for i in ids if len(i) >= 32]
+    ids = []
+    for t in texts:
+        enc = None
+        for encoder in (
+            lambda s: tok.encode(s),
+            lambda s: tok(s)["input_ids"],
+            lambda s: tok(s, add_special_tokens=True)["input_ids"],
+        ):
+            try:
+                enc = encoder(t)
+                if enc and len(enc) >= 32:
+                    break
+            except Exception:
+                enc = None
+        print(f"[calib] {len(enc) if enc else 0} tokens for {t[:48]!r}")
+        if enc and len(enc) >= 32:
+            ids.append(list(enc)[: args.calib_seq_len])
     while 0 < len(ids) < args.num_calib_seqs:
         ids.append(ids[len(ids) % len(ids)])
     if not ids:
-        raise RuntimeError("no calibration sequences")
+        print(
+            "[calib] WARNING: tokenizer produced no usable sequences; falling "
+            "back to RANDOM token ids. Fine for a first boot; rerun with "
+            "--calib-file and a working tokenizer for quality calibration."
+        )
+        g = torch.Generator().manual_seed(1234)
+        return torch.randint(
+            100,
+            max(200, vocab_size),
+            (args.num_calib_seqs, args.calib_seq_len),
+            generator=g,
+        ) % vocab_size
     return torch.tensor(ids[: args.num_calib_seqs], dtype=torch.long)
 
 
