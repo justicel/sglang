@@ -13,7 +13,14 @@ from typing import Optional
 import pytest
 import torch
 
-from sglang.srt.layers.moe.cutlass_w4a8_moe import cutlass_w4a8_moe_relu2_nocombine
+from sglang.srt.layers.moe.cutlass_w4a8_moe import (
+    cutlass_w4a8_moe,
+    cutlass_w4a8_moe_relu2_nocombine,
+)
+from sglang.kernels.ops.moe.ep_moe_kernels import (
+    silu_mul_static_tensorwise_quant_for_cutlass_moe,
+    post_reorder_for_cutlass_moe,
+)
 
 _FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 
@@ -136,7 +143,78 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
     print("SUCCESS: relu2_nocombine route outputs match the reference.")
 
 
+def test_gated_sanity(M=8, N=512, K=7168, E=8, topk=8, group_size=128):
+    """Stock gated path through the same plumbing: validates the
+    environment (image sgl_kernel vs our tree) before testing the
+    non-gated variant."""
+    torch.manual_seed(7)
+    device = "cuda"
+
+    def make_quant(e, n, k):
+        w = torch.randn(e, n, k, dtype=torch.float32, device=device) * 0.02
+        g = k // group_size
+        wg = w.view(e, n, g, group_size)
+        amax = wg.abs().amax(dim=-1, keepdim=True)
+        scale = (amax / 7.0).clamp(min=1e-8)
+        q = torch.round(wg / scale).clamp(-8, 7)
+        w_q = q.view(e, n, k).to(torch.int8)
+        w_deq = (q * scale).view(e, n, k)
+        return w_q, scale.squeeze(-1), w_deq
+
+    w1_q, s1, w1_deq = make_quant(E, 2 * N, K)
+    w2_q, s2, w2_deq = make_quant(E, K, N)
+    w1_packed = pack_int4_values_to_int8(w1_q.reshape(E, 2 * N, K)).view(E, 2 * N, K // 2)
+    w2_packed = pack_int4_values_to_int8(w2_q.reshape(E, K, N)).view(E, K, N // 2)
+    w1_scale = interleave_scales(s1).to(torch.bfloat16)
+    w2_scale = interleave_scales(s2).to(torch.bfloat16)
+
+    a = torch.randn(M, K, dtype=torch.bfloat16, device=device)
+    a1_scale = (a.abs().amax() / _FP8_MAX).float().clamp(min=1e-12).reshape(1)
+    a2_scale = torch.full((1,), 0.05, dtype=torch.float32, device=device)
+
+    a_strides1 = torch.full((E, 3), K, device=device, dtype=torch.int64)
+    c_strides1 = torch.full((E, 3), 2 * N, device=device, dtype=torch.int64)
+    a_strides2 = torch.full((E, 3), N, device=device, dtype=torch.int64)
+    c_strides2 = torch.full((E, 3), K, device=device, dtype=torch.int64)
+    expert_offsets = torch.empty((E + 1,), dtype=torch.int32, device=device)
+    problem_sizes1 = torch.empty((E, 3), dtype=torch.int32, device=device)
+    problem_sizes2 = torch.empty((E, 3), dtype=torch.int32, device=device)
+
+    scores = torch.randn(M, E, dtype=torch.bfloat16, device=device)
+    topk_ids = torch.argsort(scores, dim=-1, descending=True)[:, :topk].to(torch.int32)
+    topk_weights = torch.rand(M, topk, dtype=torch.float32, device=device)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+
+    out = cutlass_w4a8_moe(
+        a, w1_packed.contiguous(), w2_packed.contiguous(), w1_scale, w2_scale,
+        topk_weights, topk_ids,
+        a_strides1, a_strides1, c_strides1,
+        a_strides2, a_strides2, c_strides2,
+        c_strides1, c_strides2,
+        expert_offsets, problem_sizes1, problem_sizes2,
+        a1_scale, a2_scale,
+        routed_scaling_factor=1.0,
+    )
+    torch.cuda.synchronize()
+    # reference
+    a_q = fp8_roundtrip(a.float(), a1_scale.item())
+    ref = torch.zeros(M, K, dtype=torch.float32, device=device)
+    for t in range(M):
+        acc = torch.zeros(K, dtype=torch.float32, device=device)
+        for j in range(topk):
+            e = int(topk_ids[t, j])
+            c1 = a_q[t] @ w1_deq[e].T
+            gate, up = c1[:N], c1[N:]
+            h = (gate / (1.0 + torch.exp(-gate))) * up
+            h_q = fp8_roundtrip(h, a2_scale.item())
+            acc += h_q @ w2_deq[e].T * float(topk_weights[t, j])
+        ref[t] = acc
+    torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=0.15)
+    print("SUCCESS: gated sanity (stock kernel) matches reference.")
+
+
 if __name__ == "__main__":
+    test_gated_sanity()
     for m in (1, 8, 33):
         test_cutlass_w4a8_moe_relu2_nocombine(m, 512, 7168, 8, 8, 128, torch.bfloat16)
     print("ALL PASSED")
