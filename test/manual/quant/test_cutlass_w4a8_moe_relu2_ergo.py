@@ -215,6 +215,10 @@ def test_gated_sanity(M=8, N=512, K=7168, E=8, topk=8, group_size=128):
 
 if __name__ == "__main__":
     test_gated_sanity()
+    # Real Ergo GEMM shapes: GEMM1 (N=4096, K=8192), GEMM2 (N=8192, K=4096)
+    # -> both take the kernel's generic dispatch path (k % 512 == 0).
     for m in (1, 8, 33):
-        test_cutlass_w4a8_moe_relu2_nocombine(m, 512, 7168, 8, 8, 128, torch.bfloat16)
+        test_cutlass_w4a8_moe_relu2_nocombine(m, 4096, 8192, 8, 8, 128, torch.bfloat16)
+    # Small generic-path case (k % 512 == 0, no hard-coded table entry).
+    test_cutlass_w4a8_moe_relu2_nocombine(8, 512, 1024, 8, 8, 128, torch.bfloat16)
     print("ALL PASSED")
