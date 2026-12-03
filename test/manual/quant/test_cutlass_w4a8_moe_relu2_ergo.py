@@ -213,7 +213,95 @@ def test_gated_sanity(M=8, N=512, K=7168, E=8, topk=8, group_size=128):
     print("SUCCESS: gated sanity (stock kernel) matches reference.")
 
 
+def debug_wrapper_gemm1(M=8, N=4096, K=8192, E=8, topk=8, group_size=128):
+    """Replicate cutlass_w4a8_moe_relu2_nocombine up to GEMM1 with prints,
+    then try GEMM1 with (A) prepare-produced + col0-fixup problem sizes and
+    (B) hand-built [N, count, K] problem sizes, to isolate the culprit."""
+    from sgl_kernel import cutlass_w4a8_moe_mm
+    from sglang.kernels.ops.moe.cutlass_prepare_moe_input import (
+        cutlass_prepare_moe_input,
+    )
+    from sglang.kernels.ops.moe.ep_moe_kernels import pre_reorder_for_cutlass_moe
+
+    device = "cuda"
+    torch.manual_seed(1234)
+
+    def make_quant(e, n, k):
+        w = torch.randn(e, n, k, dtype=torch.float32, device=device) * 0.02
+        g = k // group_size
+        wg = w.view(e, n, g, group_size)
+        amax = wg.abs().amax(dim=-1, keepdim=True)
+        scale = (amax / 7.0).clamp(min=1e-8)
+        q = torch.round(wg / scale).clamp(-8, 7)
+        return q.view(e, n, k).to(torch.int8), scale.squeeze(-1)
+
+    w1_q, s1 = make_quant(E, N, K)
+    w1_packed = pack_int4_values_to_int8(w1_q.reshape(E, N, K)).view(E, N, K // 2).contiguous()
+    w1_scale = interleave_scales(s1).to(torch.bfloat16)
+
+    a = torch.randn(M, K, dtype=torch.bfloat16, device=device)
+    a1_scale = (a.abs().amax() / _FP8_MAX).float().clamp(min=1e-12).reshape(1)
+    scores = torch.randn(M, E, dtype=torch.bfloat16, device=device)
+    topk_ids = torch.argsort(scores, dim=-1, descending=True)[:, :topk].to(torch.int32)
+
+    a_strides1 = torch.full((E, 3), K, device=device, dtype=torch.int64)
+    c_strides1 = torch.full((E, 3), N, device=device, dtype=torch.int64)
+    expert_offsets = torch.empty((E + 1,), dtype=torch.int32, device=device)
+    problem_sizes1 = torch.empty((E, 3), dtype=torch.int32, device=device)
+    problem_sizes2 = torch.empty((E, 3), dtype=torch.int32, device=device)
+    a_map = torch.empty(topk_ids.numel(), dtype=torch.int32, device=device)
+    c_map = torch.empty(topk_ids.numel(), dtype=torch.int32, device=device)
+
+    cutlass_prepare_moe_input(
+        topk_ids, expert_offsets, problem_sizes1, problem_sizes2,
+        a_map, c_map, E, N, K, transpose_problem_sizes=True,
+    )
+    torch.cuda.synchronize()
+    print("prepare: expert_offsets =", expert_offsets.tolist())
+    print("prepare: problem_sizes1 (raw) =", problem_sizes1.tolist())
+    print("prepare: problem_sizes2 (raw) =", problem_sizes2.tolist())
+
+    gateup_input = torch.empty((M * topk, K), device=device, dtype=torch.float8_e4m3fn)
+    pre_reorder_for_cutlass_moe(a, gateup_input, c_map, topk_ids, a1_scale, E, topk, M, K)
+    torch.cuda.synchronize()
+
+    def run_gemm(ps, tag):
+        c1 = torch.empty((M * topk, N), device=device, dtype=torch.bfloat16)
+        try:
+            cutlass_w4a8_moe_mm(
+                c1, gateup_input, w1_packed, a1_scale.float(), w1_scale,
+                expert_offsets[:-1], ps,
+                a_strides1, a_strides1, c_strides1, c_strides1,
+                128, topk,
+            )
+            torch.cuda.synchronize()
+            print(f"GEMM1 {tag}: LAUNCHED OK")
+            return True
+        except Exception as e:
+            print(f"GEMM1 {tag}: FAILED - {str(e).splitlines()[0]}")
+            return False
+
+    ps_a = problem_sizes1.clone()
+    ps_a[0::3] = N
+    print("variant A ps1 (col0 -> N):", ps_a.tolist())
+    ok_a = run_gemm(ps_a, "A: prepare + col0 fixup")
+
+    counts = torch.bincount(topk_ids.reshape(-1).long(), minlength=E).int()
+    ps_b = torch.stack(
+        [
+            torch.full((E,), N, device=device, dtype=torch.int32),
+            counts,
+            torch.full((E,), K, device=device, dtype=torch.int32),
+        ],
+        dim=1,
+    ).contiguous()
+    print("variant B ps1 (hand-built [N, count, K]):", ps_b.tolist())
+    ok_b = run_gemm(ps_b, "B: hand-built [N, count, K]")
+    return ok_a, ok_b
+
+
 if __name__ == "__main__":
+    debug_wrapper_gemm1()
     test_gated_sanity()
     # Real Ergo GEMM shapes: GEMM1 (N=4096, K=8192), GEMM2 (N=8192, K=4096)
     # -> both take the kernel's generic dispatch path (k % 512 == 0).
