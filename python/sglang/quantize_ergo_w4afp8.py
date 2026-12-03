@@ -645,7 +645,6 @@ def main():
                 p_dn, s_dn = quant_int4_group(down_bf16[e].T.float(), args.group_size)
                 packed_down.append(p_dn)
                 scale_down.append(s_dn)
-            del up_bf16, down_bf16
             out_layer[f"layers.{lid}.feed_forward.up_proj"] = torch.stack(
                 packed_up
             ).contiguous()  # int8 [E, I, H//2]
@@ -672,6 +671,7 @@ def main():
                 w_deq = dequant_int4_group(packed_up[e], scale_up[e], args.group_size)
                 rel = (w_ref - w_deq).norm() / w_ref.norm()
                 print(f"  layer {lid} expert 0 up rel-RMS residual: {rel:.4f}")
+            del up_bf16, down_bf16
         else:
             print("  dense layer (passthrough)")
 
