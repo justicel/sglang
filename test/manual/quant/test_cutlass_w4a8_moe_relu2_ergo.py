@@ -59,8 +59,8 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
         scale = (amax / 7.0).clamp(min=1e-8)
         q = torch.round(wg / scale).clamp(-8, 7)
         w_q = q.view(e, n, k).to(torch.int8)
+        w_deq = (q * scale).view(e, n, k)  # scale is still [e,n,g,1] here
         scale = scale.squeeze(-1)  # [e, n, groups]
-        w_deq = (q * scale).view(e, n, k)
         return w_q, scale, w_deq
 
     w1_q, scale_1, w1_deq = make_quant(E, N, K)  # up proj: [E, N, K]
