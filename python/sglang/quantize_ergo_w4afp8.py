@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 
@@ -42,6 +43,18 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "BOOL": torch.bool,
+}
 
 # Boundary-matched (see _module_path_match): keep every non-expert linear
 # in BF16; only the routed expert stacks are quantized.
@@ -124,6 +137,67 @@ class ShardReader:
                 self.src / shard, framework="pt", device="cpu"
             )
         return self._open[shard].get_tensor(name)
+
+
+class RemoteShardReader:
+    """Reads safetensors tensors over HTTP range requests.
+
+    Lets the quantizer stream the 2.22 TB Ergo-bf16 master from the
+    Hugging Face hub without materializing it locally (the node's free
+    NVMe is smaller than the checkpoint). ``base`` is either an
+    https URL to the repo's resolve/main endpoint or a local path.
+    """
+
+    def __init__(self, base: str, weight_map: dict, token: str | None = None):
+        self.base = base.rstrip("/")
+        self.weight_map = weight_map
+        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._meta: dict = {}  # shard -> {name: (dtype, shape, [start, end])}
+
+    def _shard_meta(self, shard: str) -> dict:
+        if shard not in self._meta:
+            import struct
+            import urllib.request
+
+            url = f"{self.base}/{shard}"
+            req = urllib.request.Request(url, headers={**self.headers, "Range": "bytes=0-7"})
+            with urllib.request.urlopen(req) as r:
+                hlen = struct.unpack("<Q", r.read(8))[0]
+            req = urllib.request.Request(
+                url, headers={**self.headers, "Range": f"bytes=8-{8 + hlen - 1}"}
+            )
+            with urllib.request.urlopen(req) as r:
+                header = json.loads(r.read(hlen))
+            # data_offsets in the header are relative to the start of the
+            # data section (after the 8-byte length prefix + header).
+            data_base = 8 + hlen
+            out = {}
+            for k, v in header.items():
+                if k == "__metadata__":
+                    continue
+                v = dict(v)
+                v["data_offsets"] = [v["data_offsets"][0] + data_base, v["data_offsets"][1] + data_base]
+                out[k] = v
+            self._meta[shard] = out
+        return self._meta[shard]
+
+    def read(self, name: str) -> torch.Tensor:
+        import io
+        import urllib.request
+
+        shard = self.weight_map[name]
+        meta = self._shard_meta(shard)[name]
+        dtype, shape, (start, end) = meta["dtype"], meta["shape"], meta["data_offsets"]
+        url = f"{self.base}/{shard}"
+        req = urllib.request.Request(
+            url, headers={**self.headers, "Range": f"bytes={start}-{end - 1}"}
+        )
+        with urllib.request.urlopen(req) as r:
+            data = r.read()
+        torch_dtype = _DTYPES.get(dtype)
+        if torch_dtype is None:
+            raise ValueError(f"unsupported safetensors dtype {dtype!r}")
+        return torch.frombuffer(bytearray(data), dtype=torch_dtype).reshape(shape)
 
 
 # ---------------------------------------------------------------------------
@@ -338,16 +412,18 @@ def dequant_int4_group(packed: torch.Tensor, scales: torch.Tensor, group_size=12
 # ---------------------------------------------------------------------------
 
 
-def tokenize_calib(args, src: Path) -> torch.Tensor:
+def tokenize_calib(args, tok_src: str, vocab_size: int) -> torch.Tensor:
     if args.random_calib:
         g = torch.Generator().manual_seed(1234)
-        vocab = json.loads((src / "config.json").read_text())["vocab_size"]
         return torch.randint(
-            100, max(200, vocab), (args.num_calib_seqs, args.calib_seq_len), generator=g
-        ) % vocab
+            100,
+            max(200, vocab_size),
+            (args.num_calib_seqs, args.calib_seq_len),
+            generator=g,
+        ) % vocab_size
     from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 
-    tok = get_tokenizer(str(src), tokenizer_mode="auto", trust_remote_code=True)
+    tok = get_tokenizer(tok_src, tokenizer_mode="auto", trust_remote_code=True)
     texts = DEFAULT_CALIB_PROMPTS
     if args.calib_file:
         texts = [
@@ -368,8 +444,10 @@ def main():
     ap = argparse.ArgumentParser(
         description="Quantize Amazon Ergo BF16 to W4AFP8 (SGLang / Hopper)."
     )
-    ap.add_argument("--src", required=True)
+    ap.add_argument("--src", required=True, help="local checkpoint dir, or https://.../resolve/main URL of a remote safetensors checkpoint")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--tokenizer", default=None, help="tokenizer source (HF repo id or local dir); default: --src when local, Amazon-FMR/Ergo-bf16 when remote")
+    ap.add_argument("--hf-token", default=None, help="HF access token for remote reads (or env HF_TOKEN)")
     ap.add_argument("--calib-file", default=None)
     ap.add_argument(
         "--random-calib",
@@ -384,23 +462,41 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
-    src, out = Path(args.src), Path(args.out)
+    src = Path(args.src)
+    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     dev = args.device
+    remote = args.src.startswith("http")
+    hf_token = args.hf_token or os.environ.get("HF_TOKEN")
 
-    cfg = json.loads((src / "config.json").read_text())
+    def fetch_json(url: str) -> dict:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {hf_token}"} if hf_token else {})
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read())
+
+    if remote:
+        index = fetch_json(f"{args.src}/model.safetensors.index.json")
+        cfg = fetch_json(f"{args.src}/config.json")
+        reader = RemoteShardReader(args.src, index["weight_map"], token=hf_token)
+        tok_src = args.tokenizer or "Amazon-FMR/Ergo-bf16"
+    else:
+        cfg = json.loads((src / "config.json").read_text())
+        index = load_index(src)
+        reader = ShardReader(src, index["weight_map"])
+        tok_src = args.tokenizer or str(src)
     L = cfg["num_hidden_layers"]
-    index = load_index(src)
-    reader = ShardReader(src, index["weight_map"])
     groups = group_by_layer(index["weight_map"], L)
 
     # --- non-tensor files + patched config
-    for f in src.iterdir():
-        if f.suffix == ".safetensors" or f.name == "model.safetensors.index.json":
-            continue
-        if f.is_file():
-            shutil.copy(f, out / f.name)
+    if not remote:
+        for f in src.iterdir():
+            if f.suffix == ".safetensors" or f.name == "model.safetensors.index.json":
+                continue
+            if f.is_file():
+                shutil.copy(f, out / f.name)
     out_cfg = dict(cfg)
     out_cfg["quantization_config"] = {
         "quant_method": "w4afp8",
@@ -410,7 +506,7 @@ def main():
     }
     (out / "config.json").write_text(json.dumps(out_cfg, indent=2))
 
-    calib_ids = tokenize_calib(args, src)
+    calib_ids = tokenize_calib(args, tok_src, cfg["vocab_size"])
     S, T = calib_ids.shape
     print(f"calibration: {S} sequences x {T} tokens")
 
