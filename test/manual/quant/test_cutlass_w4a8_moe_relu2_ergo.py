@@ -81,9 +81,22 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
 
     a = torch.randn(M, K, dtype=dtype, device=device)
     a1_scale = (a.abs().amax() / _FP8_MAX).float().clamp(min=1e-12).reshape(1)
-    # Static a2 scale: amax of relu^2 outputs is unknown ahead of time, so
-    # use a calibration-style generous scale (matches static-scheme usage).
-    a2_scale = torch.full((1,), 0.05, dtype=torch.float32, device=device)
+    # Routing: every token picks `topk` distinct experts.
+    scores = torch.randn(M, E, dtype=dtype, device=device)
+    topk_ids = torch.argsort(scores, dim=-1, descending=True)[:, :topk].to(torch.int32)
+    topk_weights = torch.rand(M, topk, dtype=torch.float32, device=device)
+    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+
+    # Static a2 scale calibrated from the true relu^2 amax (production
+    # checkpoints calibrate this the same way; an arbitrary value saturates).
+    a_q_pre = fp8_roundtrip(a.float(), a1_scale.item())
+    h_amax = 0.0
+    for t in range(M):
+        for j in range(topk):
+            e = int(topk_ids[t, j])
+            c1 = (a_q_pre[t] @ w1_deq[e].T).to(torch.bfloat16).float()
+            h_amax = max(h_amax, torch.clamp(c1, min=0.0).pow(2).amax().item())
+    a2_scale = torch.full((1,), h_amax / _FP8_MAX, dtype=torch.float32, device=device)
 
     # Strides as W4AFp8MoEMethod.create_weights builds them for is_gated=False.
     a_strides1 = torch.full((E, 3), K, device=device, dtype=torch.int64)
@@ -96,12 +109,6 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
     expert_offsets = torch.empty((E + 1,), dtype=torch.int32, device=device)
     problem_sizes1 = torch.empty((E, 3), dtype=torch.int32, device=device)
     problem_sizes2 = torch.empty((E, 3), dtype=torch.int32, device=device)
-
-    # Routing: every token picks `topk` distinct experts.
-    scores = torch.randn(M, E, dtype=dtype, device=device)
-    topk_ids = torch.argsort(scores, dim=-1, descending=True)[:, :topk].to(torch.int32)
-    topk_weights = torch.rand(M, topk, dtype=torch.float32, device=device)
-    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
     routes = cutlass_w4a8_moe_relu2_nocombine(
         a,
@@ -134,7 +141,7 @@ def test_cutlass_w4a8_moe_relu2_nocombine(M, N, K, E, topk, group_size, dtype):
     for t in range(M):
         for j in range(topk):
             e = int(topk_ids[t, j])
-            c1 = a_q[t] @ w1_deq[e].T  # [N]
+            c1 = (a_q[t] @ w1_deq[e].T).to(torch.bfloat16).float()  # [N]
             h = torch.clamp(c1, min=0.0) ** 2
             h_q = fp8_roundtrip(h, a2_scale.item())
             ref[t, j] = h_q @ w2_deq[e].T  # [K]
