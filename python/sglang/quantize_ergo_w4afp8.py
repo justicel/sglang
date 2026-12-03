@@ -431,7 +431,10 @@ def tokenize_calib(args, tok_src: str, vocab_size: int) -> torch.Tensor:
             for line in Path(args.calib_file).read_text().splitlines()
             if line.strip()
         ]
-    ids = []
+    # Concatenate every prompt's real tokens into one corpus, then chunk it
+    # into calibration sequences of the requested length. Short prompts
+    # encode to 18-27 tokens each, so per-prompt length gates are useless.
+    corpus: list[int] = []
     for t in texts:
         enc = None
         for encoder in (
@@ -441,29 +444,33 @@ def tokenize_calib(args, tok_src: str, vocab_size: int) -> torch.Tensor:
         ):
             try:
                 enc = encoder(t)
-                if enc and len(enc) >= 32:
+                if enc and len(enc) >= 8:
                     break
             except Exception:
                 enc = None
         print(f"[calib] {len(enc) if enc else 0} tokens for {t[:48]!r}")
-        if enc and len(enc) >= 32:
-            ids.append(list(enc)[: args.calib_seq_len])
-    while 0 < len(ids) < args.num_calib_seqs:
-        ids.append(ids[len(ids) % len(ids)])
-    if not ids:
-        print(
-            "[calib] WARNING: tokenizer produced no usable sequences; falling "
-            "back to RANDOM token ids. Fine for a first boot; rerun with "
-            "--calib-file and a working tokenizer for quality calibration."
-        )
-        g = torch.Generator().manual_seed(1234)
-        return torch.randint(
-            100,
-            max(200, vocab_size),
-            (args.num_calib_seqs, args.calib_seq_len),
-            generator=g,
-        ) % vocab_size
-    return torch.tensor(ids[: args.num_calib_seqs], dtype=torch.long)
+        if enc and len(enc) >= 8:
+            corpus.extend(enc)
+    need = args.num_calib_seqs * args.calib_seq_len
+    if len(corpus) < need:
+        if len(corpus) < 256:
+            print(
+                "[calib] WARNING: tokenizer produced too few tokens; falling "
+                "back to RANDOM token ids. Fine for a first boot; rerun with "
+                "--calib-file and a working tokenizer for quality calibration."
+            )
+            g = torch.Generator().manual_seed(1234)
+            return torch.randint(
+                100,
+                max(200, vocab_size),
+                (args.num_calib_seqs, args.calib_seq_len),
+                generator=g,
+            ) % vocab_size
+        corpus = (corpus * (need // len(corpus) + 1))[:need]
+    corpus = corpus[:need]
+    return torch.tensor(corpus, dtype=torch.long).view(
+        args.num_calib_seqs, args.calib_seq_len
+    )
 
 
 def main():
@@ -606,19 +613,23 @@ def main():
                 cfg["hidden_size"],
                 cfg["moe_intermediate_size"],
             )
-            up = t["feed_forward.up_proj"].to(dev, torch.float32)  # [E, H, I]
-            down = t["feed_forward.down_proj"].to(dev, torch.float32)  # [E, I, H]
+            up_bf16 = t["feed_forward.up_proj"].to(dev, torch.bfloat16)  # [E, H, I]
+            down_bf16 = t["feed_forward.down_proj"].to(dev, torch.bfloat16)  # [E, I, H]
             in_amax, mid_amax = stats
 
+            # Per-expert quantization from the bf16 stacks keeps the GPU
+            # peak near 2x34 GB (bf16) + one fp32 expert slice, instead of
+            # ~136 GB for whole-stack fp32 upcasts (OOMed at 140 GB).
             packed_up, scale_up, packed_down, scale_down = [], [], [], []
             for e in range(E):
                 # up: HF [H, I] -> param [N=I, K=H], groups along H
-                p_up, s_up = quant_int4_group(up[e].T, args.group_size)
+                p_up, s_up = quant_int4_group(up_bf16[e].T.float(), args.group_size)
                 packed_up.append(p_up)
                 scale_up.append(s_up)
-                p_dn, s_dn = quant_int4_group(down[e].T, args.group_size)
+                p_dn, s_dn = quant_int4_group(down_bf16[e].T.float(), args.group_size)
                 packed_down.append(p_dn)
                 scale_down.append(s_dn)
+            del up_bf16, down_bf16
             out_layer[f"layers.{lid}.feed_forward.up_proj"] = torch.stack(
                 packed_up
             ).contiguous()  # int8 [E, I, H//2]
@@ -641,7 +652,7 @@ def main():
 
             if args.verify:
                 e = 0
-                w_ref = up[e].T
+                w_ref = up_bf16[e].T.float()
                 w_deq = dequant_int4_group(packed_up[e], scale_up[e], args.group_size)
                 rel = (w_ref - w_deq).norm() / w_ref.norm()
                 print(f"  layer {lid} expert 0 up rel-RMS residual: {rel:.4f}")
