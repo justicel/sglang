@@ -469,7 +469,7 @@ def tokenize_calib(args, tok_src: str, vocab_size: int) -> torch.Tensor:
             corpus.extend(enc)
     need = args.num_calib_seqs * args.calib_seq_len
     if len(corpus) < need:
-        if len(corpus) < 256:
+        if len(corpus) < 64:
             print(
                 "[calib] WARNING: tokenizer produced too few tokens; falling "
                 "back to RANDOM token ids. Fine for a first boot; rerun with "
