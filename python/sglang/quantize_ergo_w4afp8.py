@@ -540,7 +540,30 @@ def main():
     groups = group_by_layer(index["weight_map"], L)
 
     # --- non-tensor files + patched config
-    if not remote:
+    if remote:
+        # The hub API lists them; fetch each with the (optional) token.
+        import urllib.request
+
+        repo_api = args.src.split("/resolve/main")[0]
+        # huggingface.co/<repo>/resolve/main -> huggingface.co/api/models/<repo>
+        api_url = repo_api.replace("https://huggingface.co/", "https://huggingface.co/api/models/")
+        siblings = fetch_json(api_url).get("siblings", [])
+        small = [
+            s2["rfilename"]
+            for s2 in siblings
+            if not s2["rfilename"].endswith(".safetensors")
+            and "index" not in s2["rfilename"]
+            and not s2["rfilename"].startswith("assets/")
+        ]
+        for rel in small:
+            req = urllib.request.Request(
+                f"{args.src}/{rel}",
+                headers={"Authorization": f"Bearer {hf_token}"} if hf_token else {},
+            )
+            with urllib.request.urlopen(req) as r:
+                (out / rel).write_bytes(r.read())
+            print(f"  fetched {rel}")
+    else:
         for f in src.iterdir():
             if f.suffix == ".safetensors" or f.name == "model.safetensors.index.json":
                 continue
